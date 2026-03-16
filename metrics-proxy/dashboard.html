@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GTM Metrics Dashboard</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #0f1419;
+            color: #e1e8ed;
+            padding: 20px;
+        }
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 20px;
+        }
+        h1 { font-size: 1.5em; color: #1da1f2; }
+        .controls { display: flex; gap: 10px; align-items: center; }
+        .controls label { font-size: 13px; color: #8899a6; }
+        .controls input[type="checkbox"] { margin-right: 4px; }
+        button {
+            background: #1da1f2;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 600;
+        }
+        button:hover { background: #1a91da; }
+        button.danger { background: #e0245e; }
+        button.danger:hover { background: #c81e54; }
+
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+            gap: 12px;
+            margin-bottom: 20px;
+        }
+        .stat-card {
+            background: #192734;
+            border-radius: 8px;
+            padding: 15px;
+            text-align: center;
+        }
+        .stat-card .label { font-size: 11px; color: #8899a6; text-transform: uppercase; letter-spacing: 1px; }
+        .stat-card .value { font-size: 1.8em; font-weight: 700; margin-top: 4px; }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 13px;
+        }
+        th {
+            background: #192734;
+            padding: 10px 12px;
+            text-align: left;
+            color: #8899a6;
+            font-weight: 600;
+            text-transform: uppercase;
+            font-size: 11px;
+            letter-spacing: 0.5px;
+            position: sticky;
+            top: 0;
+            cursor: pointer;
+        }
+        th:hover { color: #1da1f2; }
+        td {
+            padding: 8px 12px;
+            border-bottom: 1px solid #253341;
+        }
+        tr:hover td { background: #192734; }
+        .duration { font-weight: 700; font-variant-numeric: tabular-nums; }
+        .fast { color: #17bf63; }
+        .medium { color: #ffad1f; }
+        .slow { color: #e0245e; }
+        .method {
+            font-weight: 600;
+            font-size: 11px;
+            padding: 2px 6px;
+            border-radius: 3px;
+            background: #253341;
+        }
+        .status { font-variant-numeric: tabular-nums; }
+        .status-ok { color: #17bf63; }
+        .status-err { color: #e0245e; }
+        .path {
+            max-width: 400px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            color: #8899a6;
+        }
+        .timestamp { color: #657786; font-size: 12px; font-variant-numeric: tabular-nums; }
+        .table-wrapper {
+            max-height: calc(100vh - 220px);
+            overflow-y: auto;
+            border-radius: 8px;
+            border: 1px solid #253341;
+        }
+        .empty { text-align: center; padding: 40px; color: #657786; }
+        .auto-refresh { font-size: 12px; color: #657786; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>GTM Server-Side Tag Manager Metrics</h1>
+        <div class="controls">
+            <label><input type="checkbox" id="autoRefresh" checked> Auto-refresh (2s)</label>
+            <button onclick="fetchMetrics()">Refresh</button>
+            <button class="danger" onclick="clearMetrics()">Clear</button>
+        </div>
+    </div>
+
+    <div class="stats-grid" id="statsGrid">
+        <div class="stat-card"><div class="label">Requests</div><div class="value" id="statCount">-</div></div>
+        <div class="stat-card"><div class="label">Avg Duration</div><div class="value" id="statAvg">-</div></div>
+        <div class="stat-card"><div class="label">P95 Duration</div><div class="value" id="statP95">-</div></div>
+        <div class="stat-card"><div class="label">Max Duration</div><div class="value" id="statMax">-</div></div>
+        <div class="stat-card"><div class="label">Avg E2E</div><div class="value" id="statE2eAvg">-</div></div>
+        <div class="stat-card"><div class="label">P95 E2E</div><div class="value" id="statE2eP95">-</div></div>
+    </div>
+
+    <div class="table-wrapper">
+        <table>
+            <thead>
+                <tr>
+                    <th data-sort="id">#</th>
+                    <th data-sort="timestamp">Time</th>
+                    <th data-sort="method">Method</th>
+                    <th data-sort="path">Path</th>
+                    <th data-sort="statusCode">Status</th>
+                    <th data-sort="durationMs">Duration (ms)</th>
+                    <th data-sort="endToEndMs">E2E (ms)</th>
+                </tr>
+            </thead>
+            <tbody id="tableBody">
+                <tr><td colspan="7" class="empty">No requests captured yet. Fire some events!</td></tr>
+            </tbody>
+        </table>
+    </div>
+
+    <script>
+        let currentData = null;
+        let sortField = null;
+        let sortAsc = false;
+
+        function durationClass(ms) {
+            if (ms < 100) return 'fast';
+            if (ms < 500) return 'medium';
+            return 'slow';
+        }
+
+        function statusClass(code) {
+            return code >= 200 && code < 400 ? 'status-ok' : 'status-err';
+        }
+
+        function formatTime(iso) {
+            const d = new Date(iso);
+            return d.toLocaleTimeString() + '.' + String(d.getMilliseconds()).padStart(3, '0');
+        }
+
+        function renderStats(stats) {
+            document.getElementById('statCount').textContent = stats.duration ? stats.duration.count : 0;
+            document.getElementById('statAvg').textContent = stats.duration ? stats.duration.avg + 'ms' : '-';
+            document.getElementById('statP95').textContent = stats.duration ? stats.duration.p95 + 'ms' : '-';
+            document.getElementById('statMax').textContent = stats.duration ? stats.duration.max + 'ms' : '-';
+            document.getElementById('statE2eAvg').textContent = stats.endToEnd ? stats.endToEnd.avg + 'ms' : '-';
+            document.getElementById('statE2eP95').textContent = stats.endToEnd ? stats.endToEnd.p95 + 'ms' : '-';
+        }
+
+        function renderTable(entries) {
+            const tbody = document.getElementById('tableBody');
+            if (!entries || entries.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="7" class="empty">No requests captured yet. Fire some events!</td></tr>';
+                return;
+            }
+
+            let sorted = entries;
+            if (sortField) {
+                sorted = entries.slice().sort((a, b) => {
+                    let va = a[sortField], vb = b[sortField];
+                    if (va === null || va === undefined) va = -1;
+                    if (vb === null || vb === undefined) vb = -1;
+                    if (typeof va === 'string') return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+                    return sortAsc ? va - vb : vb - va;
+                });
+            }
+
+            tbody.innerHTML = sorted.map(e => `
+                <tr>
+                    <td>${e.id}</td>
+                    <td class="timestamp">${formatTime(e.timestamp)}</td>
+                    <td><span class="method">${e.method}</span></td>
+                    <td class="path" title="${e.path}">${e.path}</td>
+                    <td class="status ${statusClass(e.statusCode)}">${e.statusCode}</td>
+                    <td class="duration ${durationClass(e.durationMs)}">${e.durationMs}</td>
+                    <td class="duration ${e.endToEndMs !== null ? durationClass(e.endToEndMs) : ''}">${e.endToEndMs !== null ? e.endToEndMs : '-'}</td>
+                </tr>
+            `).join('');
+        }
+
+        async function fetchMetrics() {
+            try {
+                const resp = await fetch('/api/metrics');
+                const data = await resp.json();
+                currentData = data;
+                renderStats(data.stats);
+                renderTable(data.entries);
+            } catch (err) {
+                console.error('Failed to fetch metrics:', err);
+            }
+        }
+
+        async function clearMetrics() {
+            await fetch('/api/metrics/clear', { method: 'POST' });
+            fetchMetrics();
+        }
+
+        // Column sorting
+        document.querySelectorAll('th[data-sort]').forEach(th => {
+            th.addEventListener('click', () => {
+                const field = th.dataset.sort;
+                if (sortField === field) {
+                    sortAsc = !sortAsc;
+                } else {
+                    sortField = field;
+                    sortAsc = false;
+                }
+                if (currentData) renderTable(currentData.entries);
+            });
+        });
+
+        // Auto-refresh
+        let refreshInterval = setInterval(fetchMetrics, 2000);
+        document.getElementById('autoRefresh').addEventListener('change', (e) => {
+            if (e.target.checked) {
+                refreshInterval = setInterval(fetchMetrics, 2000);
+            } else {
+                clearInterval(refreshInterval);
+            }
+        });
+
+        // Initial fetch
+        fetchMetrics();
+    </script>
+</body>
+</html>

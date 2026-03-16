@@ -278,6 +278,7 @@
 
   function sendEvent(eventName, params) {
     params.send_to = MEASUREMENT_ID;
+    params._relay_ts = Date.now();
     scheduleCallback(function() {
       window.gtag('event', eventName, params);
       eventStats.sent++;
