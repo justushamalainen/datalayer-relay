@@ -67,6 +67,25 @@ services:
     networks:
       - gtm-network
 
+  # Metrics Proxy for preview server
+  metrics-proxy-preview:
+    build:
+      context: ./metrics-proxy
+      dockerfile: Dockerfile
+    container_name: metrics-proxy-preview
+    environment:
+      UPSTREAM_HOST: gtm-preview
+      UPSTREAM_PORT: "8080"
+      PROXY_PORT: "8080"
+      DASHBOARD_PORT: "9090"
+    ports:
+      - "9091:9090"
+    depends_on:
+      - gtm-preview
+    restart: unless-stopped
+    networks:
+      - gtm-network
+
   # Nginx HTTPS Reverse Proxy for GTM servers
   nginx:
     image: nginx:alpine
@@ -82,7 +101,7 @@ services:
         condition: service_completed_successfully
       metrics-proxy:
         condition: service_started
-      gtm-preview:
+      metrics-proxy-preview:
         condition: service_started
     restart: unless-stopped
     networks:

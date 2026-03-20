@@ -114,11 +114,27 @@ dashboardApp.post('/api/metrics/clear', (req, res) => {
   res.json({ ok: true });
 });
 
-// --- Start both servers ---
-proxyApp.listen(PROXY_PORT, () => {
-  console.log(`[metrics-proxy] Proxy listening on :${PROXY_PORT} → ${UPSTREAM_HOST}:${UPSTREAM_PORT}`);
-});
+function resetMetrics() {
+  metrics.length = 0;
+  requestCounter = 0;
+}
 
-dashboardApp.listen(DASHBOARD_PORT, () => {
-  console.log(`[metrics-proxy] Dashboard listening on :${DASHBOARD_PORT}`);
-});
+// --- Start both servers (only when run directly) ---
+if (require.main === module) {
+  proxyApp.listen(PROXY_PORT, () => {
+    console.log(`[metrics-proxy] Proxy listening on :${PROXY_PORT} → ${UPSTREAM_HOST}:${UPSTREAM_PORT}`);
+  });
+
+  dashboardApp.listen(DASHBOARD_PORT, () => {
+    console.log(`[metrics-proxy] Dashboard listening on :${DASHBOARD_PORT}`);
+  });
+}
+
+module.exports = {
+  proxyApp,
+  dashboardApp,
+  addMetric,
+  computeStats,
+  metrics,
+  resetMetrics
+};
