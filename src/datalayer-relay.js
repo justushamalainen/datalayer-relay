@@ -1,409 +1,539 @@
 /******************************
- *  SST (Server-Side Tagging) Relay Script
- *
- *  This script intercepts dataLayer pushes and relays ONLY events
- *  (pushes with an 'event' property) to a server-side GTM container.
- *
+ * SST (Server-Side Tagging) Relay Script
+ * Cookie consent handled in this version 
+ * SST endpoint decoupled
  ******************************/
 
 (function (window, document) {
-  'use strict';
+	'use strict';
 
-  /******************************
-   *  CONFIG — EDIT THESE
-   ******************************/
-  var MEASUREMENT_ID = '{{GA4_PROPERTY}}';
-  var SERVER_CONTAINER_URL = '{{SERVER_CONTAINER_URL}}';
-  var LOAD_GTAG_FROM_SST = true;
-  var DEBUG = true;
+	/******************************
+	 * CONFIG
+	 ******************************/
+	var MEASUREMENT_ID = '{{GA4_PROPERTY}}';
+	var SERVER_CONTAINER_URL = '{{SERVER_CONTAINER_URL}}';
+	var COOKIE_DOMAIN = '{{COOKIE_DOMAIN}}';
+	var LOAD_GTAG_FROM_SST = false;
+	var DELAY_GTAG_LOAD_MS = 2000;
+	var RELAY_VERSION = 'dlr-vanilla-v3.4.0'; // gtag-style consent + cookie banner events forwarded to sGTM
 
-  var BLOCKED_EVENT_PREFIXES = ['gtm.', 'js'];
-  var PARAM_DENYLIST = [
-    'send_to', 'eventCallback', 'eventTimeout',
-    'gtm.uniqueEventId', 'gtm.start', 'gtm.element', 'gtm.elementText', 'gtm.elementId'
-  ];
-  var PARAM_DENY_PREFIXES = ['gtm'];
+	// Production default
+	var DEBUG = false;
 
-  var COMMON_GTAG_PARAMS = [
-    'page_location', 'page_referrer', 'page_title', 'link_url', 'link_domain',
-    'engagement_time_msec', 'debug_mode', 'non_interaction', 'user_id', 'session_id',
-    'campaign', 'source', 'medium', 'term', 'content', 'gclid', 'dclid',
-    'transaction_id', 'value', 'currency', 'tax', 'shipping', 'affiliation',
-    'coupon', 'payment_type', 'shipping_tier', 'method', 'items',
-    'item_list_name', 'item_list_id', 'creative_name', 'creative_slot',
-    'location_id', 'item_category', 'item_category2', 'item_category3',
-    'item_category4', 'item_category5', 'item_id', 'item_name',
-    'search_term', 'content_type', 'content_id', 'video_title',
-    'video_url', 'video_provider'
-  ];
+	var BLOCKED_EVENT_PREFIXES = ['gtm.', 'js'];
+	
+	// Convert to object for O(1) lookup performance
+	var BLOCKED_EVENT_EXACT = {
+		'A message Close': true,
+		'advance_filters': true,
+		'advfilters': true,
+		'error.inbox.claimOffer': true,
+		'error.inbox.getMessages': true,
+		'Event.Balance_Refresh': true,
+		'Event.boris.contactverification': true,
+		'Event.ChangePin': true,
+		'Event.FastLogin': true,
+		'Event.FeebackLoad': true,
+		'Event.Functionality.BalanceBreakdown': true,
+		'Event.Functionality.BCT': true,
+		'Event.Functionality.Cts': true,
+		'Event.Functionality.Generic': true,
+		'Event.Functionality.JumioKyc': true,
+		'Event.Functionality.SELogos': true,
+		'Event.inbox.messageDeleted': true,
+		'Event.inbox.previewOpenedLessthan1Sec': true,
+		'Event.inbox.unknown_source': true,
+		'Event.OverAskSKU': true,
+		'gameMultiplier': true,
+		'GEOLocation.ERROR': true,
+		'Integration with message': true,
+		'Message View': true,
+		'page.referringAction': true,
+		'productDetail': true,
+		'qubit.experience': true,
+		'Session.End': true,
+		'shownextraces': true,
+		'StaticData': true,
+		'Toast message timeout': true
+	};
 
-  var BUNDLED_PARAM_NAME = 'datalayer';
-  var PERSISTENT_FIELDS = [];
-  var RELAY_DATALAYER_NAME = 'relayDL';
-  var RELAY_VERSION = 'v2.3-' + new Date().toISOString();
+	// Convert to object for O(1) lookup performance
+	var PARAM_DENYLIST = {
+		'send_to': true,
+		'eventCallback': true,
+		'eventTimeout': true,
+		'gtm.uniqueEventId': true,
+		'gtm.start': true,
+		'gtm.element': true,
+		'gtm.elementText': true,
+		'gtm.elementId': true
+	};
+	var PARAM_DENY_PREFIXES = ['gtm'];
 
-  var USE_IDLE_CALLBACK = true;
+	var PERSIST_PREFIXES = ['browser.', 'page.', 'user.', 'device.', 'native.'];
 
-  // Convert COMMON_GTAG_PARAMS array to object for fast lookups
-  var COMMON_GTAG_PARAM_KEYS = {};
-  for (var i = 0; i < COMMON_GTAG_PARAMS.length; i++) {
-    COMMON_GTAG_PARAM_KEYS[COMMON_GTAG_PARAMS[i]] = true;
-  }
+	var BUNDLED_PARAM_NAME = 'datalayer';
+	var PERSISTENT_FIELDS = [];
+	var RELAY_DATALAYER_NAME = 'relayDL';
 
-  /******************************
-   *  HELPER FUNCTIONS
-   ******************************/
-  function log() {
-    if (DEBUG && typeof console !== 'undefined') {
-      console.log.apply(console, arguments);
-    }
-  }
+	// Persistent state limits
+	var PERSIST_MAX_KEYS = 200;
+	var PERSIST_TTL_MS = 30 * 60 * 1000; // 30 minutes
 
-  function startsWithAny(str, prefixes) {
-    if (!str || !prefixes || !prefixes.length) return false;
-    for (var i = 0; i < prefixes.length; i++) {
-      if (str.indexOf(prefixes[i]) === 0) return true;
-    }
-    return false;
-  }
+	/******************************
+	 * FAST LOOKUPS
+	 ******************************/
+	var COMMON_GTAG_PARAMS = [
+		'page_location', 'page_referrer', 'page_title', 'link_url', 'link_domain',
+		'engagement_time_msec', 'debug_mode', 'non_interaction', 'user_id', 'session_id',
+		'campaign', 'source', 'medium', 'term', 'content', 'gclid', 'dclid',
+		'transaction_id', 'value', 'currency', 'tax', 'shipping', 'affiliation',
+		'coupon', 'payment_type', 'shipping_tier', 'method', 'items',
+		'item_list_name', 'item_list_id', 'creative_name', 'creative_slot',
+		'location_id', 'item_category', 'item_category2', 'item_category3',
+		'item_category4', 'item_category5', 'item_id', 'item_name',
+		'search_term', 'content_type', 'content_id', 'video_title',
+		'video_url', 'video_provider'
+	];
 
-  function shouldBlockEventName(eventName) {
-    return startsWithAny(String(eventName || ''), BLOCKED_EVENT_PREFIXES);
-  }
+	var COMMON_GTAG_PARAM_KEYS = {};
+	for (var i = 0; i < COMMON_GTAG_PARAMS.length; i++) {
+		COMMON_GTAG_PARAM_KEYS[COMMON_GTAG_PARAMS[i]] = true;
+	}
 
-  function shouldDropParamKey(key) {
-    return PARAM_DENYLIST.indexOf(key) > -1 || startsWithAny(key, PARAM_DENY_PREFIXES);
-  }
+	// Consent Events from OneTrust needed for Google Consent Mode Processing
+	var ONETRUST_CONSENT_EVENTS = {
+		'OneTrustLoaded': 'default',
+		'OneTrustGroupsUpdated': 'update'
+	};
 
-  function safeStringify(obj) {
-    var seen = [];
-    return JSON.stringify(obj, function (key, value) {
-      if (typeof value === 'object' && value !== null) {
-        if (seen.indexOf(value) !== -1) return '[Circular]';
-        seen.push(value);
-      }
-      return value;
-    });
-  }
+	// OneTrust cookie banner interaction events that arrive as gtag-style Arguments objects.
+	var ONETRUST_BANNER_EVENTS = {
+		'cookie_banner_loaded': true,
+		'trackOptanonEvent':  true
+	};
 
-  function normalizeParamValue(val) {
-    if (val === null || val === undefined) return val;
-    var t = typeof val;
-    if (t === 'string' || t === 'number' || t === 'boolean') return val;
-    try { return safeStringify(val); } catch (e) { return String(val); }
-  }
+	/******************************
+	 * LOGGING (true no-op when DEBUG=false)
+	 ******************************/
+	var log = DEBUG
+		? function () { console.log.apply(console, arguments); }
+		: function () { };
 
-  function isEmptyValue(val) {
-    return val === null || val === undefined || val === '';
-  }
+	/******************************
+	 * HELPERS
+	 ******************************/
+	function startsWithAny(str, prefixes) {
+		if (!str) return false;
+		for (var i = 0; i < prefixes.length; i++) {
+			if (str.startsWith(prefixes[i])) return true;
+		}
+		return false;
+	}
 
-  function scheduleCallback(fn) {
-    if (USE_IDLE_CALLBACK && typeof requestIdleCallback === 'function') {
-      requestIdleCallback(fn);
-    } else {
-      fn();
-    }
-  }
+	function shouldBlockEventName(eventName) {
+		var name = String(eventName || '');
+		// Check exact matches first (O(1) lookup)
+		if (BLOCKED_EVENT_EXACT[name]) return true;
+		// Then check prefixes
+		return startsWithAny(name, BLOCKED_EVENT_PREFIXES);
+	}
 
-  /******************************
-   *  GTAG INITIALIZATION
-   ******************************/
-  var gtagOverrideAttempts = [];
-  var currentGtag = null;
-  var ownGtagScriptUrl = null;
+	function shouldDropParamKey(key) {
+		return PARAM_DENYLIST[key] || startsWithAny(key, PARAM_DENY_PREFIXES);
+	}
 
-  function isFromOwnGtagScript(stack) {
-    if (!ownGtagScriptUrl || !stack) return false;
-    // Check if the stack contains our gtag.js URL
-    return stack.indexOf(ownGtagScriptUrl) !== -1;
-  }
+	function safeStringify(obj) {
+		var seen = new WeakSet();
+		return JSON.stringify(obj, function (key, value) {
+			if (typeof value === 'object' && value !== null) {
+				if (seen.has(value)) return '[Circular]';
+				seen.add(value);
+			}
+			return value;
+		});
+	}
 
-  function initializeGtag() {
-    // Initialize custom dataLayer for gtag
-    window[RELAY_DATALAYER_NAME] = window[RELAY_DATALAYER_NAME] || [];
+	function normalizeParamValue(val) {
+		if (val === null || val === undefined) return val;
+		var t = typeof val;
+		if (t === 'string' || t === 'number' || t === 'boolean') return val;
+		try { return safeStringify(val); } catch (e) { return String(val); }
+	}
 
-    // Create our initial gtag function (queue-based)
-    currentGtag = function() {
-      window[RELAY_DATALAYER_NAME].push(arguments);
-    };
+	function isEmptyValue(val) {
+		return val === null || val === undefined || val === '';
+	}
 
-    // Build our gtag.js URL for later comparison
-    var idParam = 'id=' + encodeURIComponent(MEASUREMENT_ID);
-    var layerParam = '&l=' + encodeURIComponent(RELAY_DATALAYER_NAME);
-    ownGtagScriptUrl = (LOAD_GTAG_FROM_SST && SERVER_CONTAINER_URL)
-      ? SERVER_CONTAINER_URL.replace(/\/+$/, '') + '/gtag/js?' + idParam + layerParam
-      : 'https://www.googletagmanager.com/gtag/js?' + idParam + layerParam;
+	function scheduleEvent(callback) {
+		if (typeof requestIdleCallback === 'function') {
+			requestIdleCallback(callback, { timeout: 1000 });
+		} else {
+			setTimeout(callback, 0);
+		}
+	}
 
-    // Monitor window.gtag with defineProperty
-    try {
-      Object.defineProperty(window, 'gtag', {
-        get: function() {
-          return currentGtag;
-        },
-        set: function(newValue) {
-          var stack = new Error().stack || 'Stack not available';
-          var isFromOwn = isFromOwnGtagScript(stack);
+	/******************************
+	 * GTAG-STYLE ARGUMENTS DETECTION
+	 ******************************/
+	function isGtagArguments(obj) {
+		return obj &&
+			typeof obj === 'object' &&
+			typeof obj[0] === 'string' &&
+			Object.prototype.hasOwnProperty.call(obj, '0') &&
+			!Object.prototype.hasOwnProperty.call(obj, 'event');
+	}
 
-          var attemptInfo = {
-            timestamp: new Date().toISOString(),
-            newValueType: typeof newValue,
-            newValueString: String(newValue).substring(0, 200),
-            stack: stack,
-            accepted: isFromOwn,
-            source: isFromOwn ? 'own-gtag-script' : 'external'
-          };
-          gtagOverrideAttempts.push(attemptInfo);
+	function handleGtagStyleConsent(obj) {
+		if (!isGtagArguments(obj)) return false;
 
-          if (isFromOwn) {
-            // Accept override from our own gtag.js script
-            currentGtag = newValue;
-            log(
-              '%c[GTAG OVERRIDE ACCEPTED]%c From our gtag.js script',
-              'background: #28a745; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold;',
-              'color: #28a745;'
-            );
-          } else {
-            // Log but accept external overrides too (so gtag still works)
-            // but keep track that it happened
-            console.warn(
-              '%c[GTAG OVERRIDE DETECTED]%c External script tried to set window.gtag',
-              'background: #ff9800; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold;',
-              'color: #ff9800; font-weight: bold;'
-            );
-            console.warn('New value:', newValue);
-            console.warn('Stack trace:', stack);
-            console.log('Override attempts so far:', gtagOverrideAttempts);
+		var command = obj[0];
+		var arg1 = obj[1];
 
-            // Still accept it so things don't break, but we've logged it
-            currentGtag = newValue;
-          }
-        },
-        configurable: false,
-        enumerable: true
-      });
-      log('[Gtag Monitor] window.gtag is now being monitored for overrides');
-      log('[Gtag Monitor] Own script URL:', ownGtagScriptUrl);
-    } catch (e) {
-      // Fallback if defineProperty fails
-      window.gtag = currentGtag;
-      console.warn('[Gtag Monitor] Could not monitor window.gtag:', e);
-    }
+		// Handle: gtag('consent', 'default'|'update', {consent_state}) direct passthrough
+		if (command === 'consent') {
+			var arg2 = obj[2];
+			if ((arg1 === 'default' || arg1 === 'update') && arg2 && typeof arg2 === 'object') {
+				window.relay_gtag('consent', arg1, arg2);
+				log('[DLR] Consent ' + arg1 + ' applied (gtag-style)');
+				return true;
+			}
+			return false;
+		}
 
-    // Configure gtag immediately (gtag has built-in queueing)
-    window.gtag('js', new Date());
-    window.gtag('config', MEASUREMENT_ID, {
-      send_page_view: false,
-      transport_url: SERVER_CONTAINER_URL ? SERVER_CONTAINER_URL.replace(/\/+$/, '') : undefined
-    });
+		// Handle: gtag('event', 'OneTrustLoaded'|'OneTrustGroupsUpdated', {...}), Normalize and delegate to handleOneTrustConsent
+		if (command === 'event' && ONETRUST_CONSENT_EVENTS[arg1]) {
+			var params = obj[2];
+			var groupsStr = params && params.OnetrustActiveGroups;
+			if (!groupsStr) return false;
 
-    // Load gtag.js script
-    var script = document.createElement('script');
-    script.async = true;
-    script.src = ownGtagScriptUrl;
-    document.head.appendChild(script);
-  }
+			return handleOneTrustConsent({
+				event: arg1,
+				OnetrustActiveGroups: groupsStr
+			});
+		}
 
-  /******************************
-   *  PERSISTENCE
-   ******************************/
-  var persistentState = {};
+		// Handle: gtag('event', 'cookie_banner_*', {...})
+		if (command === 'event' && ONETRUST_BANNER_EVENTS[arg1]) {
+			var bannerParams = obj[2] && typeof obj[2] === 'object' ? obj[2] : {};
+			var bannerObj = Object.assign({ event: arg1 }, bannerParams);
+			updatePersistentState(bannerObj);
+			var bannerMerged = mergeWithPersistentState(bannerObj);
+			var normalised = splitAndBundleParams(bannerMerged);
+			eventStats.processed++;
+			queueEvent(arg1, normalised);
+			log('[DLR] Cookie banner event queued:', arg1);
+			return true;
+		}
 
-  function updatePersistentState(obj) {
-    if (!PERSISTENT_FIELDS.length) return;
+		return false;
+	}
 
-    for (var i = 0; i < PERSISTENT_FIELDS.length; i++) {
-      var fieldName = PERSISTENT_FIELDS[i];
-      if (Object.prototype.hasOwnProperty.call(obj, fieldName)) {
-        var value = obj[fieldName];
-        if (!isEmptyValue(value)) {
-          persistentState[fieldName] = value;
-          log('[Persistence] Updated %o = %o', fieldName, value);
-        } else {
-          delete persistentState[fieldName];
-          log('[Persistence] Cleared %o (empty value)', fieldName);
-        }
-      }
-    }
-  }
+	/******************************
+	 * CONSENT HANDLING (NON-BLOCKING)
+	 ******************************/
+	function parseOneTrustGroups(groupStr) {
+		var map = {};
+		if (!groupStr || typeof groupStr !== 'string') return map;
+		var parts = groupStr.split(',');
+		for (var i = 0; i < parts.length; i++) {
+			if (parts[i]) map[parts[i]] = true;
+		}
+		return map;
+	}
 
-  function mergeWithPersistentState(obj) {
-    if (!PERSISTENT_FIELDS.length || !Object.keys(persistentState).length) {
-      return obj;
-    }
+	function buildConsentFromOneTrust(groupsStr) {
+		var groups = parseOneTrustGroups(groupsStr);
+		var analyticsGranted = !!groups['C0002'];
+		var adsGranted = !!groups['C0004'];
 
-    // Create merged object: persistent state + current event
-    var merged = {};
-    for (var key in persistentState) {
-      merged[key] = persistentState[key];
-    }
-    for (var key in obj) {
-      merged[key] = obj[key];
-    }
-    return merged;
-  }
+		return {
+			analytics_storage: analyticsGranted ? 'granted' : 'denied',
+			ad_storage: adsGranted ? 'granted' : 'denied',
+			ad_user_data: adsGranted ? 'granted' : 'denied',
+			ad_personalization: adsGranted ? 'granted' : 'denied'
+		};
+	}
 
-  /******************************
-   *  PARAMETER PROCESSING
-   ******************************/
-  function splitAndBundleParams(sourceObj) {
-    var topLevel = {};
-    var bundle = {};
+	function handleOneTrustConsent(obj) {
+		if (!obj || !obj.OnetrustActiveGroups) return false;
 
-    for (var key in sourceObj) {
-      if (key === 'event') continue;
-      if (shouldDropParamKey(key)) continue;
+		if (obj.event === 'OneTrustLoaded') {
+			var state = buildConsentFromOneTrust(obj.OnetrustActiveGroups);
+			window.relay_gtag('consent', 'default', state);
+			log('[DLR] Consent default applied');
+			return true;
+		}
 
-      var val = sourceObj[key];
-      if (COMMON_GTAG_PARAM_KEYS[key]) {
-        topLevel[key] = normalizeParamValue(val);
-      } else {
-        bundle[key] = val;
-      }
-    }
+		if (obj.event === 'OneTrustGroupsUpdated') {
+			var updated = buildConsentFromOneTrust(obj.OnetrustActiveGroups);
+			window.relay_gtag('consent', 'update', updated);
+			log('[DLR] Consent updated');
+			return true;
+		}
 
-    if (Object.keys(bundle).length) {
-      topLevel[BUNDLED_PARAM_NAME] = safeStringify(bundle);
-    }
-    return topLevel;
-  }
+		return false;
+	}
 
-  /******************************
-   *  EVENT PROCESSING
-   ******************************/
-  var eventStats = {
-    processed: 0,
-    sent: 0,
-    blocked: 0
-  };
+	/******************************
+	 * GTAG INIT
+	 ******************************/
+	function initializeGtag() {
+		window[RELAY_DATALAYER_NAME] = window[RELAY_DATALAYER_NAME] || [];
+		window.relay_gtag = window.relay_gtag || function () {
+			window[RELAY_DATALAYER_NAME].push(arguments);
+		};
 
-  function sendEvent(eventName, params) {
-    params.send_to = MEASUREMENT_ID;
-    scheduleCallback(function() {
-      window.gtag('event', eventName, params);
-      eventStats.sent++;
-      log('[SST forward] (#%o) gtag("event", %o, %o)', eventStats.sent, eventName, params);
-    });
-  }
+		window.relay_gtag('js', new Date());
+		window.relay_gtag('config', MEASUREMENT_ID, {
+			send_page_view: false,
+			transport_url: SERVER_CONTAINER_URL
+				? SERVER_CONTAINER_URL.replace(/\/+$/, '')
+				: undefined,
+			relay_version: RELAY_VERSION,
+			cookie_domain: COOKIE_DOMAIN || 'auto',
+			cookie_flags: 'secure;samesite=none'
+		});
 
-  function processDataLayerObject(obj) {
-    if (!obj || typeof obj !== 'object') return;
+		var script = document.createElement('script');
+		script.async = true;
 
-    // Update persistent state from any dataLayer push
-    updatePersistentState(obj);
+		var idParam = 'id=' + encodeURIComponent(MEASUREMENT_ID);
+		var layerParam = '&l=' + encodeURIComponent(RELAY_DATALAYER_NAME);
 
-    // Only forward objects with an event property
-    if (!Object.prototype.hasOwnProperty.call(obj, 'event')) {
-      log('[SST process] Data-only push (no event property)');
-      return;
-    }
+		var sstSrc = SERVER_CONTAINER_URL.replace(/\/+$/, '') +
+			'/gtag/js?' + idParam + layerParam;
 
-    eventStats.processed++;
-    var eventName = String(obj.event || '').trim();
+		var googleSrc =
+			'https://www.googletagmanager.com/gtag/js?' +
+			idParam + layerParam;
 
-    // Block filtered events
-    if (!eventName || shouldBlockEventName(eventName)) {
-      eventStats.blocked++;
-      log('[SST blocked] Event blocked: %o', eventName);
-      return;
-    }
+		var fallbackTriggered = false;
 
-    log('[SST process] Processing event #%o: %o', eventStats.processed, eventName);
+		script.onerror = function () {
+			if (fallbackTriggered) return;
+			fallbackTriggered = true;
+			if (DEBUG) {
+				console.warn('[DLR] SST gtag load failed. Falling back to Google CDN.');
+			}
+			var fallbackScript = document.createElement('script');
+			fallbackScript.async = true;
+			fallbackScript.src = googleSrc;
+			setTimeout(function () {
+				document.body.appendChild(fallbackScript);
+			}, DELAY_GTAG_LOAD_MS);
+		};
 
-    // Merge with persistent state and send
-    var mergedObj = mergeWithPersistentState(obj);
-    var params = splitAndBundleParams(mergedObj);
-    sendEvent(eventName, params);
-  }
+		script.src = (LOAD_GTAG_FROM_SST && SERVER_CONTAINER_URL)
+			? sstSrc
+			: googleSrc;
 
-  /******************************
-   *  DATALAYER INTERCEPTION
-   ******************************/
-  var dl = window.dataLayer = window.dataLayer || [];
-  var originalPush = dl.push.bind(dl);
+		setTimeout(function () {
+			document.body.appendChild(script);
+		}, DELAY_GTAG_LOAD_MS);
 
-  // Intercept dataLayer.push
-  dl.push = function () {
-    // Process and relay events BEFORE adding to dataLayer
-    for (var i = 0; i < arguments.length; i++) {
-      if (arguments[i] && typeof arguments[i] === 'object') {
-        processDataLayerObject(arguments[i]);
-      }
-    }
-    // Then add to dataLayer for other listeners
-    var result = originalPush.apply(dl, arguments);
-    return result;
-  };
+	}
 
-  // Process existing dataLayer entries
-  try {
-    for (var i = 0; i < dl.length; i++) {
-      if (dl[i] && typeof dl[i] === 'object') {
-        processDataLayerObject(dl[i]);
-      }
-    }
-  } catch (_) {}
+	/******************************
+	 * PERSISTENT STATE (bounded)
+	 ******************************/
+	var persistentState = {};
+	var persistentMeta = {}; // { key: lastUpdated }
 
-  /******************************
-   *  INITIALIZATION
-   ******************************/
-  log('========================================');
-  log('   DataLayer Relay Script Loaded');
-  log('   Version:', RELAY_VERSION);
-  log('   App DataLayer: window.dataLayer');
-  log('   Gtag DataLayer: window.' + RELAY_DATALAYER_NAME);
-  log('   Persistent Fields:', PERSISTENT_FIELDS.length ? PERSISTENT_FIELDS : 'None');
-  log('   Idle Callback:', USE_IDLE_CALLBACK ? 'ON' : 'OFF');
-  log('   Debug Mode:', DEBUG ? 'ON' : 'OFF');
-  log('========================================');
+	function cleanupPersistentState(now) {
+		for (var k in persistentMeta) {
+			if (now - persistentMeta[k] > PERSIST_TTL_MS) {
+				delete persistentMeta[k];
+				delete persistentState[k];
+			}
+		}
+	}
 
-  scheduleCallback(initializeGtag);
+	function enforcePersistentLimit() {
+		var keys = Object.keys(persistentState);
+		if (keys.length <= PERSIST_MAX_KEYS) return;
 
-  /******************************
-   *  DEBUG UTILITIES
-   ******************************/
-  window.dataLayerRelayVersion = RELAY_VERSION;
-  window.dataLayerRelayStats = function() {
-    console.log('========================================');
-    console.log('   DataLayer Relay Statistics');
-    console.log('   Version:', RELAY_VERSION);
-    console.log('----------------------------------------');
-    console.log('   Processed:', eventStats.processed, '(events with event property)');
-    console.log('   Blocked:', eventStats.blocked, '(filtered events)');
-    console.log('   Sent:', eventStats.sent, '(forwarded to SST)');
-    console.log('----------------------------------------');
-    console.log('   Persistent state:', persistentState);
-    console.log('========================================');
-    return eventStats;
-  };
+		keys.sort(function (a, b) {
+			return persistentMeta[a] - persistentMeta[b];
+		});
 
-  window.dataLayerRelayGtagOverrides = function() {
-    console.log('========================================');
-    console.log('   Gtag Override Attempts');
-    console.log('========================================');
-    console.log('   Own gtag.js URL:', ownGtagScriptUrl);
-    console.log('----------------------------------------');
-    if (gtagOverrideAttempts.length === 0) {
-      console.log('   No override attempts detected');
-    } else {
-      var ownCount = gtagOverrideAttempts.filter(function(a) { return a.accepted; }).length;
-      var externalCount = gtagOverrideAttempts.length - ownCount;
-      console.log('   Total attempts:', gtagOverrideAttempts.length);
-      console.log('   From own script:', ownCount);
-      console.log('   From external:', externalCount);
-      console.log('----------------------------------------');
-      gtagOverrideAttempts.forEach(function(attempt, index) {
-        var sourceLabel = attempt.accepted ? '✅ OWN' : '⚠️  EXTERNAL';
-        console.log('   Attempt #' + (index + 1) + ' [' + sourceLabel + ']:');
-        console.log('     Time:', attempt.timestamp);
-        console.log('     Source:', attempt.source);
-        console.log('     Type:', attempt.newValueType);
-        console.log('     Value:', attempt.newValueString);
-        console.log('     Stack:', attempt.stack);
-        console.log('');
-      });
-    }
-    console.log('========================================');
-    return gtagOverrideAttempts;
-  };
+		while (keys.length > PERSIST_MAX_KEYS) {
+			var oldest = keys.shift();
+			delete persistentState[oldest];
+			delete persistentMeta[oldest];
+		}
+	}
+
+	function updatePersistentState(obj) {
+		var now = Date.now();
+		cleanupPersistentState(now);
+
+		for (var i = 0; i < PERSISTENT_FIELDS.length; i++) {
+			var explicit = PERSISTENT_FIELDS[i];
+			if (Object.prototype.hasOwnProperty.call(obj, explicit)) {
+				var v = obj[explicit];
+				if (!isEmptyValue(v)) {
+					persistentState[explicit] = v;
+					persistentMeta[explicit] = now;
+				} else {
+					delete persistentState[explicit];
+					delete persistentMeta[explicit];
+				}
+			}
+		}
+
+		for (var key in obj) {
+			if (startsWithAny(key, PERSIST_PREFIXES)) {
+				var value = obj[key];
+				if (!isEmptyValue(value)) {
+					persistentState[key] = value;
+					persistentMeta[key] = now;
+				} else {
+					delete persistentState[key];
+					delete persistentMeta[key];
+				}
+			}
+		}
+
+		enforcePersistentLimit();
+	}
+
+	function mergeWithPersistentState(obj) {
+		return Object.keys(persistentState).length
+			? Object.assign({}, persistentState, obj)
+			: obj;
+	}
+
+	/******************************
+	 * PARAM PROCESSING
+	 ******************************/
+	function splitAndBundleParams(sourceObj) {
+		var topLevel = {};
+		var bundle = {};
+
+		for (var key in sourceObj) {
+			if (key === 'event') continue;
+			if (shouldDropParamKey(key)) continue;
+
+			var val = sourceObj[key];
+			if (COMMON_GTAG_PARAM_KEYS[key]) {
+				topLevel[key] = normalizeParamValue(val);
+			} else {
+				bundle[key] = val;
+			}
+		}
+
+		if (Object.keys(bundle).length) {
+			topLevel[BUNDLED_PARAM_NAME] = safeStringify(bundle);
+		}
+		return topLevel;
+	}
+
+	/******************************
+	 * EVENT QUEUE + ERROR HANDLING
+	 ******************************/
+	var eventStats = { processed: 0, sent: 0, blocked: 0 };
+	var eventQueue = [];
+	var retryQueue = [];
+	var isFlushScheduled = false;
+
+	function sendEvent(event) {
+		try {
+			event.params.send_to = MEASUREMENT_ID;
+			window.relay_gtag('event', event.eventName, event.params);
+			eventStats.sent++;
+		} catch (err) {
+			retryQueue.push(event);
+			log('[SST error] gtag failed, queued for retry', err);
+		}
+	}
+
+	function flushEventQueue() {
+		isFlushScheduled = false;
+
+		while (eventQueue.length > 0) {
+			sendEvent(eventQueue.shift());
+		}
+
+		if (retryQueue.length) {
+			var tmp = retryQueue.slice();
+			retryQueue.length = 0;
+			for (var i = 0; i < tmp.length; i++) {
+				sendEvent(tmp[i]);
+			}
+		}
+	}
+
+	function queueEvent(eventName, params) {
+		eventQueue.push({ eventName: eventName, params: params });
+
+		if (!isFlushScheduled) {
+			isFlushScheduled = true;
+			scheduleEvent(flushEventQueue);
+		}
+	}
+
+	function processDataLayerObject(obj) {
+		if (!obj || typeof obj !== 'object') return;
+
+		if (handleGtagStyleConsent(obj)) return;
+
+		if (handleOneTrustConsent(obj)) return;
+
+		updatePersistentState(obj);
+
+		if (!Object.prototype.hasOwnProperty.call(obj, 'event')) return;
+
+		eventStats.processed++;
+
+		var eventName = String(obj.event || '').trim();
+
+		if (!eventName || shouldBlockEventName(eventName)) {
+			eventStats.blocked++;
+			return;
+		}
+
+		var mergedObj = mergeWithPersistentState(obj);
+		var params = splitAndBundleParams(mergedObj);
+		queueEvent(eventName, params);
+	}
+
+	/******************************
+	 * DATALAYER INTERCEPT
+	 ******************************/
+	var dl = window.dataLayer = window.dataLayer || [];
+	var originalPush = dl.push.bind(dl);
+
+	dl.push = function () {
+		for (var i = 0; i < arguments.length; i++) {
+			if (arguments[i] && typeof arguments[i] === 'object') {
+				processDataLayerObject(arguments[i]);
+			}
+		}
+		return originalPush.apply(dl, arguments);
+	};
+
+	try {
+		for (var j = 0; j < dl.length; j++) {
+			if (dl[j] && typeof dl[j] === 'object') {
+				processDataLayerObject(dl[j]);
+			}
+		}
+	} catch (_) { }
+
+	/******************************
+	 * INIT
+	 ******************************/
+	log('DLR loaded', RELAY_VERSION);
+	initializeGtag();
+
+	/******************************
+	 * DEBUG
+	 ******************************/
+	window.dataLayerRelayVersion = RELAY_VERSION;
+	window.dataLayerRelayStats = function () {
+		console.table(eventStats);
+		return eventStats;
+	};
 
 })(window, document);
